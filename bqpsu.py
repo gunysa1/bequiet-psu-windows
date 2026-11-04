@@ -233,7 +233,11 @@ class PSU:
             os.close(self.fd)
 
     def __enter__(self):
-        self.open_session()
+        try:  # __exit__ doesn't run when __enter__ fails; without this the fd and its lock leak
+            self.open_session()
+        except BaseException:
+            self.close()
+            raise
         return self
 
     def __exit__(self, *exc):
