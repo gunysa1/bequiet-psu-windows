@@ -2,8 +2,8 @@
 """Read-only telemetry reader for be quiet! DARK POWER PRO 14 IO power supplies.
 
 Protocol reverse-engineered from be quiet!'s IO Center Web app (archived
-iocenter.bequiet.com bundle, 2026-06). Talks to the PSU over /dev/hidraw using
-only the Python standard library.
+iocenter.bequiet.com bundle, 2026-06). Talks to the PSU through the Windows
+HID API (winhid.py) using only the Python standard library.
 
 Safety: only commands in READ_ONLY_COMMANDS can be sent. Nothing that changes
 fan mode, rail mode, sensor config, serial number or firmware is implemented.
@@ -11,16 +11,15 @@ fan mode, rail mode, sensor config, serial number or firmware is implemented.
 
 import argparse
 import csv
-import fcntl
-import glob
 import json
 import os
 import random
-import select
 import signal
 import struct
 import sys
 import time
+
+import winhid
 
 VENDOR_ID = 0x373F
 PSU_MODELS = {
@@ -29,6 +28,7 @@ PSU_MODELS = {
 }
 
 PACKET_SIZE = 64
+REPORT_SIZE = PACKET_SIZE + 1  # Windows puts the report ID (always 0 here) in front
 CLIENT_TYPE_WEB = 2  # what IO Center Web announces in OpenSession
 
 # Packet layout (64-byte reports, report ID 0)
@@ -103,33 +103,19 @@ def crc16(data):
 
 
 def find_psus():
-    """Return [(hidraw_path, pid, model_name)] for every connected PSU."""
-    found = []
-    for node in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
-        try:
-            with open(os.path.join(node, "device", "uevent")) as f:
-                uevent = dict(line.strip().split("=", 1) for line in f if "=" in line)
-        except OSError:
-            continue
-        hid_id = uevent.get("HID_ID", "")  # e.g. 0003:0000373F:00000023
-        parts = hid_id.split(":")
-        if len(parts) != 3:
-            continue
-        vid, pid = int(parts[1], 16), int(parts[2], 16)
-        if vid == VENDOR_ID and pid in PSU_MODELS:
-            found.append(("/dev/" + os.path.basename(node), pid, PSU_MODELS[pid]))
-    return found
+    """Return [(device_path, pid, model_name)] for every connected PSU."""
+    return [(path, pid, PSU_MODELS[pid])
+            for path, vid, pid, _, in_len, out_len in winhid.enumerate_hid()
+            if vid == VENDOR_ID and pid in PSU_MODELS and in_len == out_len == REPORT_SIZE]
 
 
 class PSU:
     def __init__(self, path, timeout=1.0):
         self.path = path
         self.timeout = timeout
-        self.fd = os.open(path, os.O_RDWR)
         try:  # the PSU serves one session; keep a second bqpsu from interleaving with us
-            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(self.fd)
+            self.dev = winhid.Device(path)
+        except winhid.AlreadyOpen:
             raise PSUError(f"{path} is in use by another bqpsu.py") from None
         self.req_id = random.randint(1, 255)
         self.session = 0
@@ -162,17 +148,18 @@ class PSU:
             left = deadline - time.monotonic()
             if left <= 0:
                 raise PSUError("timeout waiting for PSU reply")
-            r, _, _ = select.select([self.fd], [], [], left)
-            if r:
-                return os.read(self.fd, PACKET_SIZE + 1)
+            report = self.dev.read(REPORT_SIZE, left)
+            if report:
+                return report[1:]  # drop the report ID
 
     def command(self, feature, command, data=b""):
         pkt = self._packet(feature, command, bytes(data))
-        os.write(self.fd, b"\x00" + pkt)  # report ID 0 prefix for hidraw
+        if not self.dev.write(b"\x00" + pkt, self.timeout):
+            raise PSUError("timeout sending command to PSU")
         deadline = time.monotonic() + self.timeout
         while True:
             buf = self._read_frame(deadline)
-            # hidraw delivers every input report to every open fd, so replies to other
+            # Windows delivers every input report to every open handle, so replies to other
             # clients' requests show up here too: match our request ID, not just the command
             if len(buf) < PACKET_SIZE or buf[OFF_REQ] != pkt[OFF_REQ] \
                     or buf[OFF_FEATURE] != feature or buf[OFF_CMD] != command:
@@ -230,10 +217,10 @@ class PSU:
             pass
         finally:
             self.session = 0
-            os.close(self.fd)
+            self.dev.close()
 
     def __enter__(self):
-        try:  # __exit__ doesn't run when __enter__ fails; without this the fd and its lock leak
+        try:  # __exit__ doesn't run when __enter__ fails; without this the handle and its lock leak
             self.open_session()
         except BaseException:
             self.close()
@@ -352,12 +339,14 @@ def print_table(psu_name, r, controls, sensors):
 def main():
     ap = argparse.ArgumentParser(description="Read-only telemetry for be quiet! Dark Power Pro 14 IO PSUs")
     ap.add_argument("--list", action="store_true", help="list connected PSUs and exit")
-    ap.add_argument("--device", help="hidraw path (default: all detected PSUs)")
+    ap.add_argument("--device", help="device path from --list (default: all detected PSUs)")
     ap.add_argument("--info", action="store_true", help="show serial, firmware, features, sensor metadata")
     ap.add_argument("--json", action="store_true", help="print JSON instead of a table")
     ap.add_argument("--watch", type=float, metavar="SEC", help="repeat every SEC seconds")
     ap.add_argument("--csv", metavar="FILE", help="append readings to FILE (implies --watch 1 if not set)")
     args = ap.parse_args()
+    if sys.stdout:  # redirected output uses the ANSI code page, which may lack "°" or "Ω"
+        sys.stdout.reconfigure(errors="replace")
 
     psus = find_psus()
     if args.device:
@@ -365,15 +354,15 @@ def main():
     if args.list or not psus:
         if not psus:
             print("No be quiet! Dark Power Pro 14 IO PSU found "
-                  "(check the IO USB cable and udev rule).", file=sys.stderr)
+                  "(check the IO USB cable).", file=sys.stderr)
             return 1
         for path, pid, name in psus:
             print(f"{path}  {VENDOR_ID:04x}:{pid:04x}  {name}")
         return 0
     if args.csv and not args.watch:
         args.watch = 1.0
-    # close the PSU session cleanly on `kill`/systemd stop, not only on Ctrl-C
-    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt))
+    # Ctrl-Break closes the PSU session cleanly too, not only Ctrl-C
+    signal.signal(signal.SIGBREAK, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt))
 
     opened = []
     try:
@@ -381,7 +370,7 @@ def main():
             try:
                 p = PSU(path)
             except PermissionError:
-                print(f"{path}: permission denied (install the udev rule, see README)", file=sys.stderr)
+                print(f"{path}: access denied (is another program using the PSU?)", file=sys.stderr)
                 return 2
             p.name = name
             p.__enter__()
@@ -436,6 +425,9 @@ def main():
     except PSUError as e:
         print(f"error: {e}", file=sys.stderr)
         return 3
+    except OSError as e:  # e.g. USB cable unplugged while watching
+        print(f"error: {e}", file=sys.stderr)
+        return 4
     finally:
         for p in opened:
             p.close()

@@ -1,85 +1,44 @@
-# bqpsu — be quiet! Dark Power Pro 14 IO telemetry on Linux
+# bqpsu: be quiet! Dark Power Pro 14 IO telemetry on Windows
 
 `bqpsu.py` is a read-only reader for the USB telemetry in be quiet!'s
-**Dark Power Pro 14 IO** power supplies. It needs only Python 3 (standard library) and
-the kernel's `hidraw` driver. You don't need IO Center, a browser or any be quiet! servers.
+**Dark Power Pro 14 IO** power supplies. It needs only Python 3.8+ (standard library) on
+Windows 10 or 11. You don't need IO Center, a browser, a driver or administrator rights.
+
+This is a Windows port of [tema-mazy/bequiet-psu-linux](https://github.com/tema-mazy/bequiet-psu-linux),
+which did the protocol work. `winhid.py` replaces Linux's `hidraw`; the rest is nearly unchanged.
 
 | USB ID | Model |
 |---|---|
-| `373f:0023` | Dark Power Pro 14 IO 1300W (tested: firmware 1.07.0) |
+| `373f:0023` | Dark Power Pro 14 IO 1300W (tested upstream on Linux: firmware 1.07.0) |
 | `373f:0024` | Dark Power Pro 14 IO 1600W (same protocol, untested) |
 
-The protocol was reverse-engineered from be quiet!'s IO Center Web app, using the archived
-`iocenter.bequiet.com` bundle from June 2026. See [Protocol](#protocol).
+**Status:** the Windows port has been tested against a simulated PSU, not yet a real one.
 
 ## 1. Connect the PSU
 
 1. Plug the supplied cable into the **IO USB** (USB-C) port on the PSU's modular panel.
 2. Plug the other end into a free **internal USB 2.0 header** on the motherboard.
-3. Boot and check that the PSU is detected:
+3. Boot and check that Windows sees it:
 
-   ```bash
-   lsusb -d 373f:
-   # Bus 001 Device 008: ID 373f:0023 be quiet! DARK POWER PRO 14 IO
+   ```powershell
+   Get-PnpDevice -PresentOnly | Where-Object InstanceId -like '*VID_373F*'
    ```
 
-   The kernel binds it to `hid-generic`, and it appears as `/dev/hidrawN`.
-   `N` can change between boots, so `bqpsu.py` finds the device by USB ID.
+## 2. Use
 
-## 2. Allow non-root access (udev)
-
-By default `/dev/hidraw*` is root-only. Install the rule from this folder:
-
-```bash
-sudo install -m 644 71-bequiet-psu.rules /etc/udev/rules.d/
-sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hidraw
+```powershell
+python bqpsu.py --list            # detected PSUs
+python bqpsu.py                   # one reading, as a table
+python bqpsu.py --info            # serial, firmware, features, sensor metadata
+python bqpsu.py --json            # one JSON line (for scripts)
+python bqpsu.py --watch 1         # table every second
+python bqpsu.py --watch 1 --json  # JSON line every second
+python bqpsu.py --csv psu.csv     # append CSV every 1 s (with --watch N for another interval)
+python bqpsu.py --device '<path>' # pick one PSU; copy the path from --list and keep the quotes
 ```
 
-The rule gives group `plugdev` read/write access and adds `uaccess`, so the user logged
-in at the desktop also gets access. Check it:
-
-```bash
-ls -l /dev/hidraw*            # the PSU node should be  crw-rw----+ root plugdev
-id -nG | grep -w plugdev      # your user must be in plugdev
-sudo usermod -aG plugdev $USER   # if not; then log out/in
-```
-
-The same rule also lets the IO Center Web app work in Chrome/Chromium, which uses
-WebHID. Firefox has no WebHID support, and snap Chromium may block hidraw.
-
-## 3. Use
-
-```bash
-./bqpsu.py --list                 # detected PSUs
-./bqpsu.py                        # one reading, as a table
-./bqpsu.py --info                 # serial, firmware, features, sensor metadata
-./bqpsu.py --json                 # one JSON line (for scripts)
-./bqpsu.py --watch 1              # table every second
-./bqpsu.py --watch 1 --json       # JSON line every second
-./bqpsu.py --csv psu.csv          # append CSV every 1 s (with --watch N for another interval)
-./bqpsu.py --device /dev/hidraw7  # pick one PSU when several are connected
-```
-
-By default every detected PSU is read. Stop with Ctrl-C or `kill`; the session is closed
-cleanly either way.
-
-Example:
-
-```
-== Dark Power Pro 14 IO 1300W (/dev/hidraw7) 2026-10-22T12:52:03
-  PSU uptime           13413 (3h43m) s
-  Fan speed            366 RPM
-  Temperature          57 °C
-  Error state          0
-  AC input power       471.4 W
-  AC input voltage     224.0 V
-  3.3V current         0.32 A     3.3V voltage   3.28 V
-  5V current           2.39 A     5V voltage     5.05 V
-  12V1 current         57.69 A    12V1 voltage   11.91 V
-  DC output (sum)      700.2 W
-  Fan mode             Silent (semi-passive)
-  Rail mode            Single
-```
+By default every detected PSU is read. Stop with Ctrl-C or Ctrl-Break; the session is
+closed cleanly. If the process is killed, the PSU's 2 s session timeout should end it.
 
 ### What you get
 
@@ -105,50 +64,41 @@ own 500 ms timer. With a GPU training job swinging hundreds of watts within a se
 one sample's DC/AC ratio can read 60–150%. Use `efficiency_avg_pct` over a long
 `--watch` run, or average the CSV yourself.
 
-### Log next to the GPU
+### Log in the background (optional)
 
-```bash
-./bqpsu.py --csv ~/work/psu_$(date +%F).csv --watch 1 &
-nvidia-smi --query-gpu=timestamp,power.draw,temperature.gpu,clocks.sm --format=csv -l 1 > ~/work/gpu_$(date +%F).csv &
-```
+This starts a logger at every logon, with no window. Adjust the two paths:
 
-### Run as a service (optional)
-
-`/etc/systemd/system/bqpsu.service`:
-
-```ini
-[Unit]
-Description=be quiet! PSU telemetry logger
-
-[Service]
-User=user
-ExecStart=/opt/bequiet-psu/bqpsu.py --watch 5 --csv /opt/bequiet-psu/psu.csv
-Restart=on-failure
-
-[Install]
-WantedBy=multi-user.target
-```
-
-```bash
-sudo systemctl daemon-reload && sudo systemctl enable --now bqpsu
+```powershell
+$action = New-ScheduledTaskAction -Execute (Get-Command pythonw).Source `
+    -Argument 'bqpsu.py --watch 5 --csv psu.csv' -WorkingDirectory 'C:\Tools\bqpsu'
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -AllowStartIfOnBatteries
+Register-ScheduledTask bqpsu -Action $action -Settings $settings `
+    -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME)
 ```
 
 ## Troubleshooting
 
 | Symptom | Fix |
 |---|---|
-| `No ... PSU found` | Check the cable (`lsusb -d 373f:`). The internal USB header may be disabled in BIOS. |
-| `permission denied` | Install the udev rule (step 2) and log in again after joining `plugdev`. |
-| `did not grant an active session` / `BUSY` | Another client holds the PSU, e.g. IO Center Web open in Chrome or a second `bqpsu.py`. The PSU allows one session at a time. Close the other client. |
-| `timeout waiting for PSU reply` | Replug the USB cable, or run `sudo udevadm trigger`. |
+| `No ... PSU found` | Check the cable and the command in step 1. The internal USB header may be disabled in BIOS. |
+| `access denied` | Another program has the PSU open exclusively. Close it. |
+| `did not grant an active session` / `BUSY` | Another client holds the PSU, e.g. IO Center or IO Center Web. The PSU allows one session at a time. Close the other client. |
+| `in use by another bqpsu.py` | A second copy is running, perhaps the scheduled task. |
+| `timeout waiting for PSU reply` | Replug the USB cable. |
+
+## Tests
+
+```powershell
+python tests/test_fake_psu.py     # simulated PSU, no hardware needed
+```
 
 ## Protocol
 
 These notes are for anyone extending the reader.
 
 - **Transport:** USB HID, vendor usage page `0xFF00`, 64-byte input and output
-  reports, no report ID. On Linux, write `0x00` followed by the 64 bytes to
-  `/dev/hidrawN`; reads return 64 bytes.
+  reports, no report ID. On Windows, reads and writes are both 65 bytes:
+  `0x00` (the report ID) followed by the 64 bytes.
 - **Packet layout:**
 
   | Byte | Field |
