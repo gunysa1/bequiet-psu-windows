@@ -66,11 +66,13 @@ one sample's DC/AC ratio can read 60–150%. Use `efficiency_avg_pct` over a lon
 
 ### Log in the background (optional)
 
-This starts a logger at every logon, with no window. Adjust the two paths:
+This starts a logger at every logon, with no window. Adjust the
+folder, but keep it somewhere only you can write to: other users can usually change files in
+folders created directly under `C:\`.
 
 ```powershell
 $action = New-ScheduledTaskAction -Execute (Get-Command pythonw).Source `
-    -Argument 'bqpsu.py --watch 5 --csv psu.csv' -WorkingDirectory 'C:\Tools\bqpsu'
+    -Argument 'bqpsu.py --watch 5 --csv psu.csv' -WorkingDirectory "$env:USERPROFILE\bqpsu"
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -AllowStartIfOnBatteries
 Register-ScheduledTask bqpsu -Action $action -Settings $settings `
     -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME)

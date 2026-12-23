@@ -14,12 +14,14 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 import _winapi
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 import bqpsu  # noqa: E402
+import winhid  # noqa: E402
 
 # index: (type, value type, exponent, raw value); values from the README example
 SENSORS = {0: (12, 4, 0, 13413), 1: (12, 4, 0, 99999), 2: (1, 2, 0, 366), 3: (2, 0, 0, 57), 4: (0, 0, 0, 0),
@@ -152,6 +154,22 @@ class Tests(unittest.TestCase):
                 with self.assertRaises(bqpsu.PSUError):
                     p.command(*command)
         self.assertLessEqual(set(psu.commands), bqpsu.READ_ONLY_COMMANDS)
+
+    def test_interrupted_transfer_is_cleaned_up(self):
+        psu = FakePSU()
+        with bqpsu.PSU(psu.path) as p:
+            for name in ("WaitForSingleObject", "CancelIoEx", "GetOverlappedResult"):
+                with self.subTest(name), mock.patch.object(winhid, name, side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        p.dev.read(65, 0.05)
+                    self.assertIsNotNone(p.dev.pending)  # memory still referenced
+                self.assertEqual(p.serial(), "TESTONLY")  # next transfer recovers
+                self.assertIsNone(p.dev.pending)
+            with mock.patch.object(winhid, "WaitForSingleObject", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    p.dev.read(65, 0.05)
+        self.assertIsNone(p.dev.pending)
+        self.assertEqual(psu.commands[-1], (1, 2))  # session still closed
 
     def test_csv_watch_keepalive_and_ctrl_break(self):
         psu = FakePSU()

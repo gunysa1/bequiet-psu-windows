@@ -135,6 +135,7 @@ class Device:
 
     def __init__(self, path):
         self.handle = self.event = self.mutex = None
+        self.pending = None  # (OVERLAPPED, buffer) that Windows may still be writing to
         # Named mutex: keeps a second bqpsu off the device. Windows drops it if we crash.
         name = "Global\\bqpsu-" + hashlib.sha256(path.lower().encode()).hexdigest()[:32]
         self.mutex = CreateMutex(None, False, name)
@@ -157,22 +158,35 @@ class Device:
             self.close()
             raise exc
 
+    def _finish(self):
+        """Cancel the pending transfer unless it is done, and wait until Windows is finished with it.
+
+        Returns (ok, bytes moved, error). self.pending is cleared only at the end, so if Ctrl-C
+        interrupts this, the memory stays referenced and the next call finishes the job.
+        """
+        ov, _ = self.pending
+        count = w.DWORD()
+        CancelIoEx(self.handle, ctypes.byref(ov))  # does nothing if already completed
+        ok = GetOverlappedResult(self.handle, ctypes.byref(ov), ctypes.byref(count), True)
+        err = ctypes.get_last_error()
+        self.pending = None
+        return ok, count.value, err
+
     def _transfer(self, fn, buf, timeout):
         """Run an overlapped ReadFile/WriteFile. Returns bytes moved, or None on timeout."""
-        ov, count = Overlapped(event=self.event), w.DWORD()
-        if not fn(self.handle, buf, len(buf), None, ctypes.byref(ov)) and \
-                ctypes.get_last_error() != ERROR_IO_PENDING:
-            raise _error()
-        try:
-            WaitForSingleObject(self.event, max(0, int(timeout * 1000 + 0.999)))
-        finally:
-            # Also reached on Ctrl-C: Windows must be finished with buf and ov before they are
-            # freed. Cancelling an already completed transfer does nothing.
-            CancelIoEx(self.handle, ctypes.byref(ov))
-            ok = GetOverlappedResult(self.handle, ctypes.byref(ov), ctypes.byref(count), True)
+        if self.pending:  # left over from an interrupted transfer
+            self._finish()
+        ov = Overlapped(event=self.event)
+        self.pending = ov, buf  # before the call: Ctrl-C can hit right after it
+        if not fn(self.handle, buf, len(buf), None, ctypes.byref(ov)):
             err = ctypes.get_last_error()
+            if err != ERROR_IO_PENDING:
+                self.pending = None
+                raise ctypes.WinError(err)
+        WaitForSingleObject(self.event, max(0, int(timeout * 1000 + 0.999)))
+        ok, count, err = self._finish()
         if ok:
-            return count.value
+            return count
         if err == ERROR_OPERATION_ABORTED:
             return None
         raise ctypes.WinError(err)
@@ -189,6 +203,8 @@ class Device:
         return self._transfer(WriteFile, buf, timeout) is not None
 
     def close(self):
+        if self.pending:
+            self._finish()
         for name in ("handle", "event", "mutex"):
             if getattr(self, name):
                 CloseHandle(getattr(self, name))
